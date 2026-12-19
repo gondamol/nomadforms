@@ -8,9 +8,62 @@ const STORE_DRAFTS = 'drafts';
 const STORE_SURVEYS = 'surveys';
 const STORE_SYNC_QUEUE = 'sync_queue';
 
+/*
+ * The raw IndexedDB API is event based: IDBRequest and IDBTransaction are not
+ * promises, and IDBTransaction has no `complete` property (that comes from
+ * the `idb` wrapper library, which this file does not use). Awaiting them
+ * resolves immediately with the request object itself, so writes were
+ * reported as done before they committed and reads returned IDBRequest
+ * objects instead of data. These helpers wrap the events properly.
+ */
+
+/**
+ * Resolve with request.result on success, reject on error.
+ * @param {IDBRequest} request
+ * @returns {Promise<*>}
+ */
+function requestToPromise(request) {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+/**
+ * Resolve when the transaction commits; reject if it errors or aborts.
+ * @param {IDBTransaction} tx
+ * @returns {Promise<void>}
+ */
+function txDone(tx) {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
+  });
+}
+
+/**
+ * Get-modify-put of one record inside an already open transaction. The put
+ * is issued from the get's success handler, so no await separates the two
+ * requests and the transaction cannot auto-commit in between. Missing
+ * records are left alone.
+ * @param {IDBObjectStore} store
+ * @param {IDBValidKey} key
+ * @param {function(Object): Object} mutate
+ */
+function updateInTx(store, key, mutate) {
+  const request = store.get(key);
+  request.onsuccess = () => {
+    if (request.result) {
+      store.put(mutate(request.result));
+    }
+  };
+}
+
 class NomadFormsDB {
   constructor() {
     this.db = null;
+    this._syncInFlight = null;
   }
 
   /**
@@ -39,6 +92,9 @@ class NomadFormsDB {
           responsesStore.createIndex('session_id', 'session_id', { unique: false });
           responsesStore.createIndex('survey_id', 'survey_id', { unique: false });
           responsesStore.createIndex('submitted_at', 'submitted_at', { unique: false });
+          // Note: booleans are not valid IndexedDB keys, so records with
+          // synced: true/false are never added to this index. Kept so the
+          // schema stays unchanged; getUnsyncedResponses() does not use it.
           responsesStore.createIndex('synced', 'synced', { unique: false });
         }
 
@@ -72,13 +128,16 @@ class NomadFormsDB {
   }
 
   /**
-   * Save survey response
+   * Save survey response.
+   *
+   * The response and its sync-queue entry are written in ONE transaction, so
+   * a crash or quota error can never leave a saved response that is not
+   * queued for upload (or a queue entry without its response).
    * @param {Object} response - Response object
-   * @returns {Promise}
+   * @returns {Promise<string>} response_id
    */
   async saveResponse(response) {
-    const tx = this.db.transaction([STORE_RESPONSES], 'readwrite');
-    const store = tx.objectStore(STORE_RESPONSES);
+    const tx = this.db.transaction([STORE_RESPONSES, STORE_SYNC_QUEUE], 'readwrite');
 
     const responseData = {
       ...response,
@@ -88,14 +147,12 @@ class NomadFormsDB {
       local_only: true
     };
 
-    await store.put(responseData);
-    await tx.complete;
-
-    // Add to sync queue
-    await this.addToSyncQueue({
+    tx.objectStore(STORE_RESPONSES).put(responseData);
+    tx.objectStore(STORE_SYNC_QUEUE).add(this._newSyncItem({
       action: 'save_response',
       data: responseData
-    });
+    }));
+    await txDone(tx);
 
     return responseData.response_id;
   }
@@ -103,19 +160,18 @@ class NomadFormsDB {
   /**
    * Save draft
    * @param {Object} draft - Draft data
-   * @returns {Promise}
+   * @returns {Promise<string>} session_id
    */
   async saveDraft(draft) {
     const tx = this.db.transaction([STORE_DRAFTS], 'readwrite');
-    const store = tx.objectStore(STORE_DRAFTS);
 
     const draftData = {
       ...draft,
       saved_at: new Date().toISOString()
     };
 
-    await store.put(draftData);
-    await tx.complete;
+    tx.objectStore(STORE_DRAFTS).put(draftData);
+    await txDone(tx);
 
     console.log('✓ Draft saved:', draftData.session_id);
     return draftData.session_id;
@@ -128,20 +184,18 @@ class NomadFormsDB {
    */
   async getDraft(sessionId) {
     const tx = this.db.transaction([STORE_DRAFTS], 'readonly');
-    const store = tx.objectStore(STORE_DRAFTS);
-    const draft = await store.get(sessionId);
+    const draft = await requestToPromise(tx.objectStore(STORE_DRAFTS).get(sessionId));
     return draft || null;
   }
 
   /**
-   * Get all drafts
+   * Get all drafts (oldest first)
    * @returns {Promise<Array>}
    */
   async getAllDrafts() {
     const tx = this.db.transaction([STORE_DRAFTS], 'readonly');
-    const store = tx.objectStore(STORE_DRAFTS);
-    const index = store.index('saved_at');
-    return await index.getAll();
+    const index = tx.objectStore(STORE_DRAFTS).index('saved_at');
+    return requestToPromise(index.getAll());
   }
 
   /**
@@ -151,21 +205,23 @@ class NomadFormsDB {
    */
   async deleteDraft(sessionId) {
     const tx = this.db.transaction([STORE_DRAFTS], 'readwrite');
-    const store = tx.objectStore(STORE_DRAFTS);
-    await store.delete(sessionId);
-    await tx.complete;
+    tx.objectStore(STORE_DRAFTS).delete(sessionId);
+    await txDone(tx);
     console.log('✓ Draft deleted:', sessionId);
   }
 
   /**
-   * Get all unsynced responses
+   * Get all unsynced responses.
+   *
+   * Booleans are not valid IndexedDB keys, so the `synced` index never
+   * contains these records and `index.getAll(false)` throws a DataError.
+   * Scan the store and filter instead (per-device volumes are small).
    * @returns {Promise<Array>}
    */
   async getUnsyncedResponses() {
     const tx = this.db.transaction([STORE_RESPONSES], 'readonly');
-    const store = tx.objectStore(STORE_RESPONSES);
-    const index = store.index('synced');
-    return await index.getAll(false);
+    const all = await requestToPromise(tx.objectStore(STORE_RESPONSES).getAll());
+    return all.filter((r) => r.synced !== true);
   }
 
   /**
@@ -175,17 +231,8 @@ class NomadFormsDB {
    */
   async markAsSynced(responseId) {
     const tx = this.db.transaction([STORE_RESPONSES], 'readwrite');
-    const store = tx.objectStore(STORE_RESPONSES);
-    const response = await store.get(responseId);
-    
-    if (response) {
-      response.synced = true;
-      response.synced_at = new Date().toISOString();
-      response.local_only = false;
-      await store.put(response);
-      await tx.complete;
-      console.log('✓ Response synced:', responseId);
-    }
+    this._markSyncedInTx(tx, responseId);
+    await txDone(tx);
   }
 
   /**
@@ -195,27 +242,17 @@ class NomadFormsDB {
    */
   async addToSyncQueue(item) {
     const tx = this.db.transaction([STORE_SYNC_QUEUE], 'readwrite');
-    const store = tx.objectStore(STORE_SYNC_QUEUE);
-
-    const syncItem = {
-      ...item,
-      created_at: new Date().toISOString(),
-      retries: 0,
-      last_error: null
-    };
-
-    await store.add(syncItem);
-    await tx.complete;
+    tx.objectStore(STORE_SYNC_QUEUE).add(this._newSyncItem(item));
+    await txDone(tx);
   }
 
   /**
-   * Get sync queue
+   * Get sync queue (in insertion order)
    * @returns {Promise<Array>}
    */
   async getSyncQueue() {
     const tx = this.db.transaction([STORE_SYNC_QUEUE], 'readonly');
-    const store = tx.objectStore(STORE_SYNC_QUEUE);
-    return await store.getAll();
+    return requestToPromise(tx.objectStore(STORE_SYNC_QUEUE).getAll());
   }
 
   /**
@@ -225,18 +262,34 @@ class NomadFormsDB {
    */
   async removeFromSyncQueue(id) {
     const tx = this.db.transaction([STORE_SYNC_QUEUE], 'readwrite');
-    const store = tx.objectStore(STORE_SYNC_QUEUE);
-    await store.delete(id);
-    await tx.complete;
+    tx.objectStore(STORE_SYNC_QUEUE).delete(id);
+    await txDone(tx);
   }
 
   /**
-   * Process sync queue
+   * Process sync queue.
+   *
+   * Items are sent in order. After the server accepts an item, removing it
+   * from the queue and marking its response as synced happen in one
+   * transaction. Concurrent calls (e.g. page load and the `online` event)
+   * share one run instead of uploading the same items twice.
    * @param {string} serverUrl - Server URL
    * @returns {Promise}
    */
   async processSyncQueue(serverUrl) {
-    if (!navigator.onLine) {
+    if (this._syncInFlight) {
+      return this._syncInFlight;
+    }
+    this._syncInFlight = this._processSyncQueue(serverUrl);
+    try {
+      return await this._syncInFlight;
+    } finally {
+      this._syncInFlight = null;
+    }
+  }
+
+  async _processSyncQueue(serverUrl) {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
       console.log('⚠ Offline - skipping sync');
       return;
     }
@@ -247,29 +300,74 @@ class NomadFormsDB {
     for (const item of queue) {
       try {
         await this.syncItem(item, serverUrl);
-        await this.removeFromSyncQueue(item.id);
-        
-        if (item.action === 'save_response' && item.data.response_id) {
-          await this.markAsSynced(item.data.response_id);
-        }
-        
-        console.log('✓ Synced:', item.action, item.id);
       } catch (error) {
         console.error('✗ Sync failed:', item.id, error);
-        // Update retry count
-        const tx = this.db.transaction([STORE_SYNC_QUEUE], 'readwrite');
-        const store = tx.objectStore(STORE_SYNC_QUEUE);
-        const updatedItem = await store.get(item.id);
-        if (updatedItem) {
-          updatedItem.retries = (updatedItem.retries || 0) + 1;
-          updatedItem.last_error = error.message;
-          await store.put(updatedItem);
-        }
-        await tx.complete;
+        await this._recordSyncFailure(item.id, error);
+        continue;
       }
+
+      await this._completeSyncItem(item);
+      console.log('✓ Synced:', item.action, item.id);
     }
 
     console.log('✓ Sync complete');
+  }
+
+  /**
+   * Remove a delivered item from the queue and, for responses, mark the
+   * response as synced: both in one transaction.
+   * @param {Object} item - Sync item
+   * @returns {Promise}
+   */
+  async _completeSyncItem(item) {
+    const isResponse = item.action === 'save_response' && item.data && item.data.response_id;
+    const stores = isResponse ? [STORE_SYNC_QUEUE, STORE_RESPONSES] : [STORE_SYNC_QUEUE];
+    const tx = this.db.transaction(stores, 'readwrite');
+    tx.objectStore(STORE_SYNC_QUEUE).delete(item.id);
+    if (isResponse) {
+      this._markSyncedInTx(tx, item.data.response_id);
+    }
+    await txDone(tx);
+  }
+
+  /**
+   * Increment the retry counter of a queue item and record the error.
+   * @param {number} id - Sync item ID
+   * @param {Error} error
+   * @returns {Promise}
+   */
+  async _recordSyncFailure(id, error) {
+    const tx = this.db.transaction([STORE_SYNC_QUEUE], 'readwrite');
+    updateInTx(tx.objectStore(STORE_SYNC_QUEUE), id, (queued) => {
+      queued.retries = (queued.retries || 0) + 1;
+      queued.last_error = error && error.message ? error.message : String(error);
+      queued.last_attempt_at = new Date().toISOString();
+      return queued;
+    });
+    await txDone(tx);
+  }
+
+  /**
+   * Queue a get-modify-put of a response inside an open transaction. The put
+   * is issued from the get's success callback, so the transaction stays
+   * active (awaiting between requests can let it auto-commit).
+   */
+  _markSyncedInTx(tx, responseId) {
+    updateInTx(tx.objectStore(STORE_RESPONSES), responseId, (response) => {
+      response.synced = true;
+      response.synced_at = new Date().toISOString();
+      response.local_only = false;
+      return response;
+    });
+  }
+
+  _newSyncItem(item) {
+    return {
+      ...item,
+      created_at: new Date().toISOString(),
+      retries: 0,
+      last_error: null
+    };
   }
 
   /**
@@ -316,23 +414,20 @@ class NomadFormsDB {
    */
   async getStats() {
     const tx = this.db.transaction([STORE_RESPONSES, STORE_DRAFTS, STORE_SYNC_QUEUE], 'readonly');
-    
-    const responsesStore = tx.objectStore(STORE_RESPONSES);
-    const draftsStore = tx.objectStore(STORE_DRAFTS);
-    const syncStore = tx.objectStore(STORE_SYNC_QUEUE);
 
-    const [responses, drafts, syncQueue] = await Promise.all([
-      responsesStore.count(),
-      draftsStore.count(),
-      syncStore.count()
+    const [responses, drafts, syncQueue, allResponses] = await Promise.all([
+      requestToPromise(tx.objectStore(STORE_RESPONSES).count()),
+      requestToPromise(tx.objectStore(STORE_DRAFTS).count()),
+      requestToPromise(tx.objectStore(STORE_SYNC_QUEUE).count()),
+      requestToPromise(tx.objectStore(STORE_RESPONSES).getAll())
     ]);
 
-    const unsyncedResponses = await this.getUnsyncedResponses();
+    const unsynced = allResponses.filter((r) => r.synced !== true).length;
 
     return {
       total_responses: responses,
-      synced_responses: responses - unsyncedResponses.length,
-      unsynced_responses: unsyncedResponses.length,
+      synced_responses: responses - unsynced,
+      unsynced_responses: unsynced,
       drafts: drafts,
       sync_queue: syncQueue
     };
@@ -344,15 +439,13 @@ class NomadFormsDB {
    */
   async clearAll() {
     const tx = this.db.transaction([STORE_RESPONSES, STORE_DRAFTS, STORE_SURVEYS, STORE_SYNC_QUEUE], 'readwrite');
-    
-    await Promise.all([
-      tx.objectStore(STORE_RESPONSES).clear(),
-      tx.objectStore(STORE_DRAFTS).clear(),
-      tx.objectStore(STORE_SURVEYS).clear(),
-      tx.objectStore(STORE_SYNC_QUEUE).clear()
-    ]);
 
-    await tx.complete;
+    tx.objectStore(STORE_RESPONSES).clear();
+    tx.objectStore(STORE_DRAFTS).clear();
+    tx.objectStore(STORE_SURVEYS).clear();
+    tx.objectStore(STORE_SYNC_QUEUE).clear();
+
+    await txDone(tx);
     console.log('✓ All data cleared');
   }
 }
@@ -360,5 +453,7 @@ class NomadFormsDB {
 // Export for use in other scripts
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = NomadFormsDB;
+  module.exports.requestToPromise = requestToPromise;
+  module.exports.txDone = txDone;
 }
 
