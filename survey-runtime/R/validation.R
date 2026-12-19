@@ -94,9 +94,9 @@ nf_validate <- function(value, rules = list(), question_label = "This field") {
   }
   
   # In list validation
-  if (!is.null(rules$in)) {
-    if (!all(value %in% rules$in)) {
-      errors <- c(errors, paste(question_label, "must be one of:", paste(rules$in, collapse = ", ")))
+  if (!is.null(rules$`in`)) {
+    if (!all(value %in% rules$`in`)) {
+      errors <- c(errors, paste(question_label, "must be one of:", paste(rules$`in`, collapse = ", ")))
     }
   }
   
@@ -250,7 +250,7 @@ nf_validate_cross_field <- function(responses, rules) {
       }
     } else if (rule$type == "conditional_required") {
       # Field is required if condition is met
-      condition_met <- eval(rule$condition, envir = responses)
+      condition_met <- nf_eval_expression(rule$condition, responses)
       if (condition_met && (is.null(responses[[rule$field]]) || responses[[rule$field]] == "")) {
         msg <- rule$message %||% paste(rule$field, "is required")
         errors <- c(errors, msg)

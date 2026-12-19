@@ -9,7 +9,9 @@ NULL
 #'
 #' Determines whether a question should be shown based on previous responses
 #'
-#' @param condition Expression or function to evaluate
+#' @param condition Function, quoted expression or condition string. Strings
+#'   and expressions are evaluated with `nf_eval_expression()`, which only
+#'   accepts a whitelisted grammar; anything else fails and yields `default`.
 #' @param responses Named list of previous responses
 #' @param default Default value if evaluation fails (default: TRUE)
 #'
@@ -20,12 +22,11 @@ nf_skip_logic <- function(condition, responses, default = TRUE) {
     if (is.function(condition)) {
       # Condition is a function
       result <- condition(responses)
-    } else if (is.language(condition)) {
-      # Condition is an expression
-      result <- eval(condition, envir = responses)
-    } else if (is.character(condition)) {
-      # Condition is a string expression
-      result <- eval(parse(text = condition), envir = responses)
+    } else if (is.language(condition) || is.character(condition)) {
+      # Condition is an expression or a string expression. It is checked
+      # against a whitelist and interpreted without eval() (see safe_expr.R),
+      # so survey definitions cannot run arbitrary R code.
+      result <- nf_eval_expression(condition, responses)
     } else {
       # Condition is already a logical value
       result <- condition
@@ -187,7 +188,7 @@ nf_show_if_all <- function(...) {
       if (is.function(cond)) {
         cond(responses)
       } else {
-        eval(cond, envir = responses)
+        nf_eval_expression(cond, responses)
       }
     })
     all(results)
@@ -207,7 +208,7 @@ nf_show_if_any <- function(...) {
       if (is.function(cond)) {
         cond(responses)
       } else {
-        eval(cond, envir = responses)
+        nf_eval_expression(cond, responses)
       }
     })
     any(results)
